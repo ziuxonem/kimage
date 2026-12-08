@@ -1,0 +1,395 @@
+import AppKit
+
+// MARK: - Cell: a single layer showing the thumbnail (cheaper than an image view)
+
+final class ThumbItem: NSCollectionViewItem {
+    static let id = NSUserInterfaceItemIdentifier("thumb")
+    let pic = CALayer()
+    let badge = CALayer()
+    var url: URL?
+    var op: Operation?
+    var flag = Flag.none {
+        didSet {
+            pic.opacity = flag == .reject ? 0.35 : 1   // rejected photos are dimmed, like Lightroom
+            badge.contents = flag.badge
+            badge.isHidden = flag == .none
+        }
+    }
+
+    override func loadView() {
+        let v = NSView()
+        v.wantsLayer = true
+        v.layer?.cornerRadius = 5
+        v.layer?.borderColor = NSColor.controlAccentColor.cgColor
+        pic.contentsGravity = .resizeAspect
+        pic.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        v.layer?.addSublayer(pic)
+        badge.backgroundColor = NSColor(white: 0, alpha: 0.6).cgColor
+        badge.cornerRadius = 4
+        badge.contentsGravity = .center
+        badge.contentsScale = 2
+        badge.isHidden = true
+        badge.actions = ["contents": NSNull(), "hidden": NSNull(), "position": NSNull(), "bounds": NSNull()]
+        v.layer?.addSublayer(badge)
+        view = v
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pic.frame = view.bounds.insetBy(dx: 5, dy: 5)
+        badge.frame = NSRect(x: 8, y: view.bounds.height - 26, width: 18, height: 18)
+        CATransaction.commit()
+    }
+
+    override var isSelected: Bool {
+        didSet {
+            view.layer?.borderWidth = isSelected ? 2 : 0
+            view.layer?.backgroundColor = isSelected ? NSColor.controlAccentColor.withAlphaComponent(0.25).cgColor : nil
+        }
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        op?.cancel()
+        op = nil
+        url = nil
+        pic.contents = nil
+        flag = .none
+    }
+}
+
+final class ThumbGrid: NSCollectionView {
+    var onKey: ((NSEvent) -> Bool)?
+    var onClick: ((Int, NSEvent.ModifierFlags) -> Void)?
+    var onSelectAll: (() -> Void)?
+    override var acceptsFirstResponder: Bool { true }
+    override func keyDown(with e: NSEvent) {
+        if onKey?(e) != true { super.keyDown(with: e) }
+    }
+    // Clicks are handled here (plain, ⇧ range, ⌘/⌃ toggle) instead of by NSCollectionView.
+    override func mouseDown(with e: NSEvent) {
+        window?.makeFirstResponder(self)
+        if let ip = indexPathForItem(at: convert(e.locationInWindow, from: nil)) { onClick?(ip.item, e.modifierFlags) }
+    }
+    override func rightMouseDown(with e: NSEvent) {}
+    override func selectAll(_ sender: Any?) { onSelectAll?() }
+}
+
+// MARK: - Filter bar: All · Picked · Unflagged · Rejected, with counts (click, or press \\)
+
+final class FilterBar: NSView {
+    var counts: [Int] = [0, 0, 0, 0] { didSet { needsDisplay = true } }
+    var selected = PhotoFilter.all { didSet { needsDisplay = true } }
+    var onSelect: ((PhotoFilter) -> Void)?
+    private var segments: [NSRect] = []
+
+    private func titles() -> [NSAttributedString] {
+        let symbols = ["", "flag.fill", "circle", "xmark"]
+        return PhotoFilter.allCases.map { f in
+            let s = NSMutableAttributedString()
+            let color: NSColor = f == selected ? .white : .secondaryLabelColor
+            let font = NSFont.systemFont(ofSize: 11, weight: f == selected ? .semibold : .regular)
+            if !symbols[f.rawValue].isEmpty,
+               let img = NSImage(systemSymbolName: symbols[f.rawValue], accessibilityDescription: f.name)?
+                .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold).applying(.init(paletteColors: [color]))) {
+                let a = NSTextAttachment()
+                a.image = img
+                s.append(NSAttributedString(attachment: a))
+            } else {
+                s.append(NSAttributedString(string: f.name, attributes: [.font: font, .foregroundColor: color]))
+            }
+            s.append(NSAttributedString(string: " \(counts[f.rawValue])", attributes: [.font: font, .foregroundColor: color]))
+            return s
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let t = titles()
+        let w = (bounds.width - 12) / CGFloat(t.count)
+        segments = (0..<t.count).map { NSRect(x: 6 + CGFloat($0) * w, y: 3, width: w, height: bounds.height - 6) }
+        for (i, r) in segments.enumerated() {
+            if i == selected.rawValue {
+                NSColor.controlAccentColor.setFill()
+                NSBezierPath(roundedRect: r.insetBy(dx: 1, dy: 0), xRadius: 5, yRadius: 5).fill()
+            }
+            let sz = t[i].size()
+            t[i].draw(at: NSPoint(x: r.midX - sz.width / 2, y: r.midY - sz.height / 2))
+        }
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        let p = convert(e.locationInWindow, from: nil)
+        if let i = segments.firstIndex(where: { $0.contains(p) }), let f = PhotoFilter(rawValue: i) { onSelect?(f) }
+    }
+}
+
+// MARK: - Sort line: "Sort: Date ↑", click for the menu (or press O / ⇧O)
+
+final class SortBar: NSView {
+    var mode = SortMode.name { didSet { needsDisplay = true } }
+    var reverse = false { didSet { needsDisplay = true } }
+    var onPick: ((SortMode, Bool) -> Void)?
+
+    override func draw(_ dirtyRect: NSRect) {
+        let str = NSMutableAttributedString(string: "Sort: ", attributes: [
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
+        str.append(NSAttributedString(string: "\(mode.name) \(reverse ? "↓" : "↑")  ▾", attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.labelColor]))
+        str.draw(at: NSPoint(x: 10, y: (bounds.height - str.size().height) / 2))
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        let menu = NSMenu()
+        for m in SortMode.allCases {
+            let item = NSMenuItem(title: m.name, action: #selector(pick(_:)), keyEquivalent: "")
+            item.tag = m.rawValue
+            item.state = m == mode ? .on : .off
+            item.target = self
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let rev = NSMenuItem(title: "Reverse Order", action: #selector(pick(_:)), keyEquivalent: "")
+        rev.tag = -1
+        rev.state = reverse ? .on : .off
+        rev.target = self
+        menu.addItem(rev)
+        menu.popUp(positioning: nil, at: NSPoint(x: 6, y: 0), in: self)
+    }
+
+    @objc private func pick(_ item: NSMenuItem) {
+        if item.tag < 0 { onPick?(mode, !reverse) } else if let m = SortMode(rawValue: item.tag) { onPick?(m, reverse) }
+    }
+}
+
+// MARK: - Pane
+
+final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollectionViewDelegate {
+    static let cell: CGFloat = 104, gap: CGFloat = 4, inset: CGFloat = 6
+
+    let grid = ThumbGrid()
+    let handle = ResizeHandle()
+    let filterBar = FilterBar()
+    let sortBar = SortBar()
+    static let barHeight: CGFloat = 28
+    static let sortHeight: CGFloat = 20
+    private let scroll = NSScrollView()
+    private var files: [URL] = []
+    weak var imageView: ImageView?
+    var onClose: (() -> Void)?   // Esc or F
+    var onDone: (() -> Void)?    // Return: back to the photo, pane stays
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        material = .sidebar
+        blendingMode = .behindWindow
+        state = .active
+
+        let layout = NSCollectionViewFlowLayout()
+        layout.itemSize = NSSize(width: Self.cell, height: Self.cell)
+        layout.minimumInteritemSpacing = Self.gap
+        layout.minimumLineSpacing = Self.gap
+        layout.sectionInset = NSEdgeInsets(top: Self.inset, left: Self.inset, bottom: Self.inset, right: Self.inset)
+        grid.collectionViewLayout = layout
+        grid.dataSource = self
+        grid.delegate = self
+        grid.isSelectable = true
+        grid.allowsMultipleSelection = true
+        grid.backgroundColors = [.clear]
+        grid.register(ThumbItem.self, forItemWithIdentifier: ThumbItem.id)
+        grid.onKey = { [weak self] e in self?.handleKey(e) ?? false }
+        grid.onClick = { [weak self] i, mods in self?.click(i, mods) }
+        grid.onSelectAll = { [weak self] in self?.selectAll() }
+
+        scroll.documentView = grid
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height - Self.barHeight - Self.sortHeight)
+        scroll.autoresizingMask = [.width, .height]
+        addSubview(scroll)
+
+        filterBar.frame = NSRect(x: 0, y: bounds.height - Self.barHeight, width: bounds.width, height: Self.barHeight)
+        filterBar.autoresizingMask = [.width, .minYMargin]
+        filterBar.onSelect = { [weak self] f in
+            guard let self else { return }
+            self.imageView?.setFilter(f)
+            self.window?.makeFirstResponder(self.grid)
+        }
+        addSubview(filterBar)
+
+        sortBar.frame = NSRect(x: 0, y: bounds.height - Self.barHeight - Self.sortHeight,
+                               width: bounds.width, height: Self.sortHeight)
+        sortBar.autoresizingMask = [.width, .minYMargin]
+        sortBar.onPick = { [weak self] m, rev in
+            guard let self else { return }
+            self.imageView?.setSort(m, reverse: rev)
+            self.window?.makeFirstResponder(self.grid)
+        }
+        addSubview(sortBar)
+
+        handle.frame = NSRect(x: 0, y: 0, width: 4, height: bounds.height)
+        handle.autoresizingMask = [.maxXMargin, .height]
+        addSubview(handle)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func reload(_ files: [URL]) {
+        self.files = files
+        grid.reloadData()
+        refreshBar()
+        if let i = imageView?.index { select(i) }
+    }
+
+    func refreshBar() {
+        guard let iv = imageView else { return }
+        filterBar.counts = PhotoFilter.allCases.map { iv.count($0) }
+        filterBar.selected = iv.filter
+        sortBar.mode = iv.sortMode
+        sortBar.reverse = iv.sortReverse
+    }
+
+    /// A flag changed: redraw that cell (if it is on screen) and the counts.
+    func flagChanged(at i: Int) {
+        refreshBar()
+        guard files.indices.contains(i), let iv = imageView,
+              let item = grid.item(at: IndexPath(item: i, section: 0)) as? ThumbItem else { return }
+        item.flag = iv.flag(of: files[i])
+    }
+
+    // MARK: Selection — the shown photo is always selected; ⇧/⌘/⌃/A select more.
+
+    private var anchor: Int?               // where a ⇧ range starts
+    private var keepSelection = false      // set while we move the shown photo inside a multi-selection
+
+    private var selection: Set<Int> { Set(grid.selectionIndexPaths.map(\.item)) }
+    var selectedURLs: [URL] { selection.sorted().compactMap { files.indices.contains($0) ? files[$0] : nil } }
+
+    /// The shown photo changed: select just it, unless we are the ones moving it within a selection.
+    func select(_ i: Int) {
+        guard files.indices.contains(i) else { setSelection([], shown: nil); return }
+        let ip = IndexPath(item: i, section: 0)
+        if !keepSelection {
+            grid.selectionIndexPaths = [ip]
+            anchor = i
+            imageView?.selectionCount = 1
+        }
+        grid.scrollToItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
+    }
+
+    private func setSelection(_ items: Set<Int>, shown: Int?) {
+        grid.selectionIndexPaths = Set(items.map { IndexPath(item: $0, section: 0) })
+        imageView?.selectionCount = max(items.count, 1)
+        guard let shown, let iv = imageView else { return }
+        keepSelection = true
+        if shown != iv.index { iv.go(to: shown) }
+        keepSelection = false
+        grid.scrollToItems(at: [IndexPath(item: shown, section: 0)], scrollPosition: .nearestHorizontalEdge)
+    }
+
+    /// ⇧: select from the anchor to `j`, and show `j`.
+    private func extend(to j: Int) {
+        guard let iv = imageView, files.indices.contains(j) else { return }
+        let a = anchor ?? iv.index
+        setSelection(Set(min(a, j)...max(a, j)), shown: j)
+    }
+
+    /// ⌘/⌃-click: add or remove one photo.
+    private func toggle(_ i: Int) {
+        guard let iv = imageView else { return }
+        var s = selection
+        if s.contains(i) {
+            guard s.count > 1 else { return }   // keep at least the shown photo
+            s.remove(i)
+            setSelection(s, shown: i == iv.index ? s.min() : iv.index)
+        } else {
+            s.insert(i)
+            setSelection(s, shown: i)
+        }
+        anchor = i
+    }
+
+    private func selectAll() {
+        guard let iv = imageView, !files.isEmpty else { return }
+        setSelection(Set(files.indices), shown: iv.index)
+    }
+
+    private func click(_ i: Int, _ mods: NSEvent.ModifierFlags) {
+        if mods.contains(.shift) { extend(to: i) }
+        else if mods.contains(.command) || mods.contains(.control) { toggle(i) }
+        else if i == imageView?.index { select(i) }
+        else { imageView?.go(to: i) }
+    }
+
+    private var columns: Int {
+        let usable = grid.bounds.width - 2 * Self.inset + Self.gap
+        return max(1, Int(usable / (Self.cell + Self.gap)))
+    }
+
+    /// ↑/↓ move by a row, ⇧ extends, A selects all; P/X/U and D/⌫ act on the whole selection;
+    /// Esc first drops a multi-selection, then closes; Return goes back to the photo; other keys work as on the photo.
+    private func handleKey(_ e: NSEvent) -> Bool {
+        guard let iv = imageView,
+              e.modifierFlags.intersection([.command, .option, .control]).isEmpty else { return false }
+        if !iv.isIdle { iv.keyDown(with: e); return true }   // crop/straighten/effect keys
+        let shift = e.modifierFlags.contains(.shift)
+        let key = e.charactersIgnoringModifiers?.lowercased() ?? ""
+        let multi = selection.count > 1
+        switch e.keyCode {
+        case 123 where shift: extend(to: iv.index - 1)
+        case 124 where shift: extend(to: iv.index + 1)
+        case 126: shift ? extend(to: iv.index - columns) : move(-columns)
+        case 125: shift ? extend(to: iv.index + columns) : move(columns)
+        case 53: if multi { select(iv.index) } else { onClose?() }
+        case 36, 76: onDone?()
+        case 51 where multi, 117 where multi: iv.trash(selectedURLs)
+        default:
+            switch key {
+            case "a": selectAll()
+            case "f": onClose?()
+            case "p" where multi: iv.setFlag(.pick, on: selectedURLs)
+            case "x" where multi: iv.setFlag(.reject, on: selectedURLs)
+            case "u" where multi: iv.setFlag(.none, on: selectedURLs)
+            case "d" where multi: iv.trash(selectedURLs)
+            default: iv.keyDown(with: e)
+            }
+        }
+        return true
+    }
+
+    private func move(_ d: Int) {
+        guard let iv = imageView else { return }
+        let j = iv.index + d
+        if files.indices.contains(j) { iv.go(to: j) }
+    }
+
+    // Data source: thumbnails only for cells being shown; cached, made in the background.
+    func collectionView(_ cv: NSCollectionView, numberOfItemsInSection section: Int) -> Int { files.count }
+
+    func collectionView(_ cv: NSCollectionView, itemForRepresentedObjectAt ip: IndexPath) -> NSCollectionViewItem {
+        let item = cv.makeItem(withIdentifier: ThumbItem.id, for: ip) as! ThumbItem
+        let u = files[ip.item]
+        item.url = u
+        item.flag = imageView?.flag(of: u) ?? .none
+        item.view.toolTip = (u.path as NSString).abbreviatingWithTildeInPath
+        if let cg = ImageCache.thumbs.object(forKey: u as NSURL) {
+            item.pic.contents = cg
+        } else {
+            item.op = ImageCache.requestThumb(u) { [weak item] cg in
+                guard let item, item.url == u else { return }
+                item.pic.contents = cg
+            }
+        }
+        return item
+    }
+
+    func collectionView(_ cv: NSCollectionView, didEndDisplaying item: NSCollectionViewItem,
+                        forRepresentedObjectAt ip: IndexPath) {
+        (item as? ThumbItem)?.op?.cancel()
+    }
+
+    func collectionView(_ cv: NSCollectionView, didSelectItemsAt ips: Set<IndexPath>) {}
+}
