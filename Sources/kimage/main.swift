@@ -14,7 +14,7 @@ O / ⇧O  sort: Name → Date → Size → Ratio → Similarity / reverse
 T  effects (Photos filters): ←/→ or 0–9 choose · Return apply
 P / X / U  pick / reject / unflag (whole selection in the thumbnails: ⇧-arrows/click, ⌘/⌃-click, A)      \\  filter: All → Picked → Unflagged → Rejected
 F  thumbnails pane (arrows move, other keys work as usual; Return back, Esc/F close)
-R / ⇧R  rotate 90°      double-click or ⌃⌘F  full screen      ⌘S  save      ⌘Z / ⇧⌘Z  undo / redo
+⇧⌘R or right-click  Show in Finder      R / ⇧R  rotate 90°      double-click or ⌃⌘F  full screen      ⌘S  save      ⌘Z / ⇧⌘Z  undo / redo
 Esc  cancel the current mode, or quit
 """
 
@@ -37,6 +37,29 @@ let cropRatios: [(name: String, value: CGFloat?)] = [
     ("Free", nil), ("Original", 0), ("Square", 1), ("16:9", 16.0 / 9), ("3:2", 1.5),
     ("4:3", 4.0 / 3), ("5:4", 1.25), ("7:5", 1.4),
 ]
+
+// MARK: - Show in Finder (right-click menus and File → Show in Finder)
+
+final class FinderReveal: NSObject {
+    static let shared = FinderReveal()
+
+    static func show(_ urls: [URL]) {
+        guard !urls.isEmpty else { return NSSound.beep() }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    /// A context menu whose one item reveals `urls` (files or folders) in Finder.
+    static func menu(for urls: [URL]) -> NSMenu {
+        let m = NSMenu()
+        let item = NSMenuItem(title: "Show in Finder", action: #selector(reveal(_:)), keyEquivalent: "")
+        item.target = shared
+        item.representedObject = urls
+        m.addItem(item)
+        return m
+    }
+
+    @objc private func reveal(_ item: NSMenuItem) { Self.show(item.representedObject as? [URL] ?? []) }
+}
 
 // MARK: - Overlay (crop box, align line, hints)
 
@@ -193,7 +216,10 @@ final class ImageView: NSView {
 
     /// Read the folder (and its subfolders when `recursive`) with flags, apply the filter, then `done`.
     /// A single folder is read at once; a recursive scan runs in the background so big trees never freeze the window.
-    private func list(_ dir: URL, then done: @escaping () -> Void = {}) {
+    /// Set while a folder just opened is being sorted: show the first photo of the sorted list.
+    private var showFirstAfterSort = false
+
+    private func list(_ dir: URL, showFirst: Bool = false, then done: @escaping () -> Void = {}) {
         listToken += 1
         let token = listToken
         let apply: ([(url: URL, flag: Flag)]) -> Void = { [weak self] scan in
@@ -205,7 +231,10 @@ final class ImageView: NSView {
             self.onFilesChanged?()
             self.overlay.needsDisplay = true
             done()
-            if self.sortMode != .name || self.sortReverse { self.resort() }
+            if self.sortMode != .name || self.sortReverse {
+                self.showFirstAfterSort = showFirst
+                self.resort()
+            }
         }
         guard recursive else { return apply(scanImages(in: dir)) }
         scanning = true
@@ -291,6 +320,10 @@ final class ImageView: NSView {
         files = all.filter { filter.passes(flag(of: $0)) }
         if let current, let i = files.firstIndex(where: { $0.path == current.path }) { index = i }
         onFilesChanged?()
+        if showFirstAfterSort {
+            showFirstAfterSort = false
+            if !files.isEmpty, index != 0 { return load(0) }
+        }
         onIndexChanged?(index)
     }
 
@@ -463,7 +496,8 @@ final class ImageView: NSView {
         files = []
         onFilesChanged?()
         window?.title = dir.lastPathComponent
-        list(dir) { [weak self] in
+        // Show the first photo of the list as sorted (until sorting finishes, the first by name).
+        list(dir, showFirst: true) { [weak self] in
             guard let self, !self.files.isEmpty else { return }
             self.load(0)
         }
@@ -471,6 +505,7 @@ final class ImageView: NSView {
 
     func go(to i: Int) {
         guard files.indices.contains(i), i != index else { return }
+        showFirstAfterSort = false   // the user moved on: keep their photo when sorting finishes
         guard confirmDiscard() else { onIndexChanged?(index); return }
         load(i)
     }
@@ -723,6 +758,10 @@ final class ImageView: NSView {
     private func clamp(_ p: NSPoint) -> NSPoint {
         let r = imageRect
         return NSPoint(x: min(max(p.x, r.minX), r.maxX), y: min(max(p.y, r.minY), r.maxY))
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        url.map { FinderReveal.menu(for: [$0]) }
     }
 
     override func mouseDown(with e: NSEvent) {
@@ -1206,6 +1245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu("File", [
             item("Open…", #selector(AppDelegate.openDocument(_:)), "o"),
             item("Save", #selector(ImageView.saveImage(_:)), "s"),
+            item("Show in Finder", #selector(RootView.showInFinder(_:)), "r", [.command, .shift]),
             item("Close", #selector(NSWindow.performClose(_:)), "w"),
         ])
         menu("Edit", [

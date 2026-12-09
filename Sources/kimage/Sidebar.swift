@@ -69,6 +69,12 @@ final class FolderOutline: NSOutlineView {
         }
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let r = row(at: convert(event.locationInWindow, from: nil))
+        guard r >= 0, let node = item(atRow: r) as? FolderNode else { return nil }
+        return FinderReveal.menu(for: [node.url])
+    }
+
     func select(_ item: Any) {
         let r = row(forItem: item)
         guard r >= 0 else { return }
@@ -339,7 +345,20 @@ final class RootView: NSView {
     @objc func redoEdit(_ sender: Any?) { imageView.redoEdit(sender) }
     @objc func saveImage(_ sender: Any?) { imageView.saveImage(sender) }
     @objc func toggleSubfolders(_ sender: Any?) { imageView.toggleSubfolders(sender) }
-    @objc func validateMenuItem(_ item: NSMenuItem) -> Bool { imageView.validateMenuItem(item) }
+    @objc func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(showInFinder(_:)) { return !finderTargets.isEmpty }
+        return imageView.validateMenuItem(item)
+    }
+
+    /// File → Show in Finder: the folder selected in the tree while it has the keyboard,
+    /// else the selected thumbnails, else the shown photo.
+    @objc func showInFinder(_ sender: Any?) { FinderReveal.show(finderTargets) }
+
+    private var finderTargets: [URL] {
+        if treeFocused, let node = sidebar.outline.item(atRow: sidebar.outline.selectedRow) as? FolderNode { return [node.url] }
+        if thumbsShown, thumbs.selectedURLs.count > 1 { return thumbs.selectedURLs }
+        return imageView.url.map { [$0] } ?? []
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -359,6 +378,8 @@ final class RootView: NSView {
     }
 
     private var treeFocused: Bool { window?.firstResponder === sidebar.outline }
+    /// Where the keyboard was before E moved it into the tree (the photo or the thumbnails).
+    private var focusBeforeTree: NSResponder?
 
     func toggleFromKey() {
         if shown && treeFocused { hide() } else { show(focus: true) }
@@ -377,6 +398,7 @@ final class RootView: NSView {
             }
         }
         if focus {
+            if !treeFocused { focusBeforeTree = window?.firstResponder }
             window?.makeFirstResponder(sidebar.outline)
             if sidebar.outline.selectedRow < 0, sidebar.outline.numberOfRows > 0 { sidebar.outline.select(sidebar.outline.item(atRow: 0)!) }
         }
@@ -386,7 +408,12 @@ final class RootView: NSView {
         guard shown else { return }
         shown = false
         openedByKey = false
-        if treeFocused { window?.makeFirstResponder(imageView) }
+        if treeFocused {
+            // Back to where the keyboard was: the thumbnails if they had it and are still open, else the photo.
+            let back: NSResponder = thumbsShown && focusBeforeTree === thumbs.grid ? thumbs.grid : imageView
+            window?.makeFirstResponder(back)
+        }
+        focusBeforeTree = nil
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.15
             sidebar.animator().setFrameOrigin(NSPoint(x: -width, y: 0))

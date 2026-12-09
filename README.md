@@ -53,6 +53,10 @@ Kimage opens a photo and shows nothing but the photo: no title bar, toolbar, but
 ### Trash
 - **⌫, ⌦ or D** moves the photo (or the selected photos) to the Trash. ⌘Z puts them back.
 
+### Show in Finder
+- Right-click the photo, a thumbnail or a folder in the sidebar and choose **Show in Finder**. A right-click inside a selection of several thumbnails shows them all.
+- **⇧⌘R** does the same from the keyboard: for the folder selected in the sidebar while it has the keyboard, else the selected thumbnails, else the photo.
+
 ## Keyboard shortcuts
 
 | Action | Keys |
@@ -72,6 +76,7 @@ Kimage opens a photo and shows nothing but the photo: no title bar, toolbar, but
 | Effects | T |
 | Apply | Return |
 | Save / undo / redo | ⌘S / ⌘Z / ⇧⌘Z |
+| Show in Finder | ⇧⌘R or right-click |
 | Full screen | double-click or ⌃⌘F |
 | Help | ? |
 | Cancel, or quit | Esc |

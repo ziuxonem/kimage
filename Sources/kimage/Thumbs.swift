@@ -64,6 +64,7 @@ final class ThumbGrid: NSCollectionView {
     var onKey: ((NSEvent) -> Bool)?
     var onClick: ((Int, NSEvent.ModifierFlags) -> Void)?
     var onSelectAll: (() -> Void)?
+    var onRightClick: ((Int, NSEvent) -> Void)?
     override var acceptsFirstResponder: Bool { true }
     override func keyDown(with e: NSEvent) {
         if onKey?(e) != true { super.keyDown(with: e) }
@@ -73,7 +74,10 @@ final class ThumbGrid: NSCollectionView {
         window?.makeFirstResponder(self)
         if let ip = indexPathForItem(at: convert(e.locationInWindow, from: nil)) { onClick?(ip.item, e.modifierFlags) }
     }
-    override func rightMouseDown(with e: NSEvent) {}
+    // ⌃-click toggles the selection (above); a right-click opens the context menu.
+    override func rightMouseDown(with e: NSEvent) {
+        if let ip = indexPathForItem(at: convert(e.locationInWindow, from: nil)) { onRightClick?(ip.item, e) }
+    }
     override func selectAll(_ sender: Any?) { onSelectAll?() }
 }
 
@@ -200,6 +204,12 @@ final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollect
         grid.register(ThumbItem.self, forItemWithIdentifier: ThumbItem.id)
         grid.onKey = { [weak self] e in self?.handleKey(e) ?? false }
         grid.onClick = { [weak self] i, mods in self?.click(i, mods) }
+        grid.onRightClick = { [weak self] i, e in
+            guard let self, files.indices.contains(i) else { return }
+            // A right-click inside a multi-selection acts on all of it, like Finder.
+            let urls = selection.count > 1 && selection.contains(i) ? selectedURLs : [files[i]]
+            NSMenu.popUpContextMenu(FinderReveal.menu(for: urls), with: e, for: grid)
+        }
         grid.onSelectAll = { [weak self] in self?.selectAll() }
 
         scroll.documentView = grid
