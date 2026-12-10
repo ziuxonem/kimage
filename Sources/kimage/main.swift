@@ -12,10 +12,11 @@ H / V  straighten: drag along a line that should be horizontal / vertical
 S  include photos in subfolders (on/off)
 O / ⇧O  sort: Name → Date → Size → Ratio → Similarity / reverse
 T  effects (Photos filters): ←/→ or 0–9 choose · Return apply
-P / X / U  pick / reject / unflag (whole selection in the thumbnails: ⇧-arrows/click, ⌘/⌃-click, A)      \\  filter: All → Picked → Unflagged → Rejected
+P / X / U  pick / reject / unflag (whole selection in the thumbnails: ⇧-arrows/click, ⌘/⌃-click, A) · Z undo the last flag
+M  select without ⇧: → adds, ← goes back, Space removes (or re-adds) the photo; M again stops, Esc cancels      \\  filter: All → Picked → Unflagged → Rejected
 F  thumbnails pane (arrows move, other keys work as usual; Return back, Esc/F close)
 ⇧⌘R or right-click  Show in Finder      R / ⇧R  rotate 90°      double-click or ⌃⌘F  full screen      ⌘S  save      ⌘Z / ⇧⌘Z  undo / redo
-Esc  cancel the current mode, or quit
+B  blackout: show a harmless picture instead (B again to come back)      Esc  cancel the current mode, or quit
 """
 
 /// The filters macOS Photos offers, provided by Core Image (first available name wins).
@@ -82,8 +83,10 @@ final class ImageView: NSView {
     var onToggleSidebar: (() -> Void)?
     var onMouseDown: (() -> Void)?
     var onToggleThumbs: (() -> Void)?
+    var onMark: (() -> Void)?               // M: open the thumbnails and start selecting
     var onIndexChanged: ((Int) -> Void)?
     var onFilesChanged: (() -> Void)?
+    var onEmpty: (() -> Void)?              // nothing left to show: empty folder, last photo trashed or filtered out
     var onFlagChanged: ((Int) -> Void)?     // index of the thumbnail to redraw
     private(set) var allFiles: [URL] = []    // the whole folder; `files` is what the filter shows
     private var flags: [String: Flag] = [:]  // by file name
@@ -195,6 +198,7 @@ final class ImageView: NSView {
     func open(_ u: URL) {
         guard confirmDiscard() else { return }
         mode = .view
+        if currentFolder != u.deletingLastPathComponent() { flagHistory = [] }
         currentFolder = u.deletingLastPathComponent()
         list(u.deletingLastPathComponent()) { [weak self] in
             guard let self else { return }
@@ -231,6 +235,7 @@ final class ImageView: NSView {
             self.onFilesChanged?()
             self.overlay.needsDisplay = true
             done()
+            if self.files.isEmpty { self.onEmpty?() }
             if self.sortMode != .name || self.sortReverse {
                 self.showFirstAfterSort = showFirst
                 self.resort()
@@ -347,8 +352,14 @@ final class ImageView: NSView {
     /// Flag several photos (the pane's selection, or just the shown one).
     func setFlag(_ f: Flag, on urls: [URL]) {
         var failed = 0
+        var changed: [(url: URL, old: Flag)] = []
         for u in urls {
-            do { try Flag.write(f, to: u); flags[u.path] = f } catch { failed += 1 }
+            let old = flag(of: u)
+            do { try Flag.write(f, to: u); flags[u.path] = f; if old != f { changed.append((u, old)) } } catch { failed += 1 }
+        }
+        if !changed.isEmpty {
+            flagHistory.append(changed)
+            if flagHistory.count > 200 { flagHistory.removeFirst() }
         }
         overlay.needsDisplay = true
         let names = Set(urls.map(\.path))
@@ -363,6 +374,7 @@ final class ImageView: NSView {
                 onIndexChanged?(i)
             } else if files.isEmpty {
                 clearShown()
+                onEmpty?()
             } else {
                 load(min(firstGone, files.count - 1))
             }
@@ -374,6 +386,42 @@ final class ImageView: NSView {
         }
         let what = urls.count == 1 ? f.label : "\(f.label) \(urls.count - failed) photos"
         flash(failed == 0 ? what : "\(what) — \(failed) couldn't be changed", seconds: 1.2)
+    }
+
+    /// Flag changes Z takes back, newest last: each file with the flag it had before. Cleared when another folder opens.
+    private var flagHistory: [[(url: URL, old: Flag)]] = []
+
+    /// Z: put back the flags the last P / X / U changed, and show that photo again.
+    func undoFlag() {
+        guard let batch = flagHistory.popLast() else { return flash("No flag change to undo", seconds: 1.2) }
+        var failed = 0
+        for (u, old) in batch {
+            do { try Flag.write(old, to: u); flags[u.path] = old } catch { failed += 1 }
+        }
+        let names = Set(batch.map(\.url.path))
+        if filter != .all {
+            // Photos the change had filtered out come back (and ones it let in go away again).
+            let current = files.indices.contains(index) ? files[index] : nil
+            files = allFiles.filter { filter.passes(flag(of: $0)) }
+            if let current, let i = files.firstIndex(where: { $0.path == current.path }) { index = i }
+            onFilesChanged?()
+        } else {
+            for (i, u) in files.enumerated() where names.contains(u.path) { onFlagChanged?(i) }
+        }
+        if let i = files.firstIndex(where: { $0.path == batch[0].url.path }) {
+            if url == nil || !files.indices.contains(index) { load(i) }
+            else if i != index { go(to: i) }
+            else { onIndexChanged?(i) }
+        } else if files.isEmpty {
+            clearShown()
+        } else if url == nil || !files.indices.contains(index) {
+            load(min(index, files.count - 1))
+        } else {
+            onIndexChanged?(index)
+        }
+        overlay.needsDisplay = true
+        let what = batch.count == 1 ? "back to \(batch[0].old.label.lowercased())" : "\(batch.count) photos"
+        flash("Undid flag: \(what)" + (failed > 0 ? " — \(failed) couldn't be changed" : ""), seconds: 1.2)
     }
 
     func setFilter(_ f: PhotoFilter) {
@@ -388,6 +436,7 @@ final class ImageView: NSView {
             if url != nil { index = i; onIndexChanged?(i) } else { load(i) }
         } else if files.isEmpty {
             clearShown()
+            onEmpty?()
         } else {
             load(0)
         }
@@ -490,6 +539,7 @@ final class ImageView: NSView {
             return
         }
         mode = .view
+        if currentFolder != dir { flagHistory = [] }
         currentFolder = dir
         clearShown()
         allFiles = []
@@ -573,6 +623,7 @@ final class ImageView: NSView {
             if files.isEmpty {
                 clearShown()
                 window?.title = "Kimage"
+                onEmpty?()
             } else {
                 load(min(firstGone, files.count - 1))
             }
@@ -658,11 +709,13 @@ final class ImageView: NSView {
             else { setSort(SortMode(rawValue: (sortMode.rawValue + 1) % SortMode.allCases.count)!, reverse: sortReverse) }
         case "p": setFlag(.pick)
         case "u": setFlag(.none)
+        case "z": mode = .view; undoFlag()
         case "x": if mode == .crop { ratioFlip.toggle(); fitCropToRatio() } else { setFlag(.reject) }
         case "\\": setFilter(PhotoFilter(rawValue: (filter.rawValue + 1) % PhotoFilter.allCases.count)!)
         case "r": rotate(clockwise: !shift)
         case "R": rotate(clockwise: false)
         case "f": mode = .view; onToggleThumbs?()
+        case "m": mode = .view; onMark?()
         case "?", "/": flash(keyHelp, seconds: 8)
         default: super.keyDown(with: e)
         }
@@ -1170,6 +1223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     let view = ImageView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
     lazy var root = RootView(imageView: view)
+    private var blackout: Blackout!
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         buildMenu()
@@ -1192,7 +1246,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
+        blackout = Blackout(window: window)
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self else { return e }
+            return self.blackout.handle(e)     // nil = swallowed
+        }
     }
+
+    @objc func toggleBlackout(_ sender: Any?) { blackout.toggle() }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if view.files.isEmpty,
@@ -1256,6 +1317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu("View", [
             item("Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
             item("Include Subfolders", #selector(ImageView.toggleSubfolders(_:)), ""),
+            item("Blackout", #selector(AppDelegate.toggleBlackout(_:)), "b", []),
         ])
         NSApp.mainMenu = main
     }

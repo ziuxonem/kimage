@@ -43,11 +43,13 @@ final class ThumbItem: NSCollectionViewItem {
         CATransaction.commit()
     }
 
-    override var isSelected: Bool {
-        didSet {
-            view.layer?.borderWidth = isSelected ? 2 : 0
-            view.layer?.backgroundColor = isSelected ? NSColor.controlAccentColor.withAlphaComponent(0.25).cgColor : nil
-        }
+    override var isSelected: Bool { didSet { refreshLook() } }
+    /// The shown photo. Normally also selected; in M mode a skipped one gets only the outline.
+    var isCursor = false { didSet { refreshLook() } }
+
+    private func refreshLook() {
+        view.layer?.borderWidth = isSelected || isCursor ? 2 : 0
+        view.layer?.backgroundColor = isSelected ? NSColor.controlAccentColor.withAlphaComponent(0.25).cgColor : nil
     }
 
     override func prepareForReuse() {
@@ -57,6 +59,7 @@ final class ThumbItem: NSCollectionViewItem {
         url = nil
         pic.contents = nil
         flag = .none
+        isCursor = false
     }
 }
 
@@ -134,6 +137,7 @@ final class FilterBar: NSView {
 final class SortBar: NSView {
     var mode = SortMode.name { didSet { needsDisplay = true } }
     var reverse = false { didSet { needsDisplay = true } }
+    var note: String? { didSet { needsDisplay = true } }   // "Selecting" while M mode is on
     var onPick: ((SortMode, Bool) -> Void)?
 
     override func draw(_ dirtyRect: NSRect) {
@@ -142,6 +146,11 @@ final class SortBar: NSView {
         str.append(NSAttributedString(string: "\(mode.name) \(reverse ? "↓" : "↑")  ▾", attributes: [
             .font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: NSColor.labelColor]))
         str.draw(at: NSPoint(x: 10, y: (bounds.height - str.size().height) / 2))
+        if let note {
+            let n = NSAttributedString(string: note, attributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.controlAccentColor])
+            n.draw(at: NSPoint(x: bounds.width - n.size().width - 10, y: (bounds.height - n.size().height) / 2))
+        }
     }
 
     override func mouseDown(with e: NSEvent) {
@@ -273,6 +282,20 @@ final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollect
     // MARK: Selection — the shown photo is always selected; ⇧/⌘/⌃/A select more.
 
     private var anchor: Int?               // where a ⇧ range starts
+
+    /// M: moving forward adds each photo the arrows move onto (no ⇧ needed); moving back changes nothing;
+    /// Space takes the shown photo out of the selection (or puts it back). Ends with M again, Esc, or an action.
+    private(set) var marking = false {
+        didSet { sortBar.note = marking ? "Selecting · M stops" : nil }
+    }
+
+    func startMarking() {
+        guard let iv = imageView, files.indices.contains(iv.index) else { return }
+        select(iv.index)       // start fresh from the shown photo
+        anchor = iv.index
+        marking = true
+        iv.flash("Selecting: → adds · ← goes back · Space removes · P/X/U/D act on it · M stops · Esc cancels", seconds: 2.5)
+    }
     private var keepSelection = false      // set while we move the shown photo inside a multi-selection
 
     private var selection: Set<Int> { Set(grid.selectionIndexPaths.map(\.item)) }
@@ -286,8 +309,32 @@ final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollect
             grid.selectionIndexPaths = [ip]
             anchor = i
             imageView?.selectionCount = 1
+            marking = false        // a plain move or click ends M mode
         }
+        moveCursor(to: i)
         grid.scrollToItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
+    }
+
+    private var cursor: Int?
+    private func moveCursor(to i: Int?) {
+        func cell(_ j: Int?) -> ThumbItem? { j.flatMap { grid.item(at: IndexPath(item: $0, section: 0)) as? ThumbItem } }
+        cell(cursor)?.isCursor = false
+        cursor = i
+        cell(i)?.isCursor = true
+    }
+
+    /// M mode: move to `j`. Going forward adds the photos moved onto; going back only moves
+    /// (to a photo to take out with Space, then carry on).
+    private func walk(to j: Int) {
+        guard let iv = imageView, files.indices.contains(j), j != iv.index else { return }
+        let i = iv.index
+        setSelection(j > i ? selection.union(i + 1...j) : selection, shown: j)
+    }
+
+    /// M mode, Space: take the shown photo out of the selection, or put it back.
+    private func toggleShown() {
+        guard let iv = imageView, files.indices.contains(iv.index) else { return }
+        setSelection(selection.symmetricDifference([iv.index]), shown: iv.index)
     }
 
     private func setSelection(_ items: Set<Int>, shown: Int?) {
@@ -297,6 +344,7 @@ final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollect
         keepSelection = true
         if shown != iv.index { iv.go(to: shown) }
         keepSelection = false
+        moveCursor(to: iv.index)
         grid.scrollToItems(at: [IndexPath(item: shown, section: 0)], scrollPosition: .nearestHorizontalEdge)
     }
 
@@ -339,7 +387,7 @@ final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollect
         return max(1, Int(usable / (Self.cell + Self.gap)))
     }
 
-    /// ↑/↓ move by a row, ⇧ extends, A selects all; P/X/U and D/⌫ act on the whole selection;
+    /// ↑/↓ move by a row, ⇧ extends (or M, without holding ⇧), A selects all; P/X/U and D/⌫ act on the whole selection;
     /// Esc first drops a multi-selection, then closes; Return goes back to the photo; other keys work as on the photo.
     private func handleKey(_ e: NSEvent) -> Bool {
         guard let iv = imageView,
@@ -348,18 +396,32 @@ final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollect
         let shift = e.modifierFlags.contains(.shift)
         let key = e.charactersIgnoringModifiers?.lowercased() ?? ""
         let multi = selection.count > 1
+            || (!selection.isEmpty && !selection.contains(iv.index))   // after M skips: act on the selection, not the shown photo
+        // Anything that acts on the selection, or leaves the pane, ends M mode.
+        if marking, [36, 76, 51, 117].contains(e.keyCode) || ["p", "x", "u", "d", "f"].contains(key) { marking = false }
         switch e.keyCode {
+        case 123 where marking: walk(to: iv.index - 1)
+        case 124 where marking: walk(to: iv.index + 1)
+        case 126 where marking: walk(to: max(iv.index - columns, 0))
+        case 125 where marking: walk(to: min(iv.index + columns, files.count - 1))
+        case 49 where marking: toggleShown()               // Space
         case 123 where shift: extend(to: iv.index - 1)
         case 124 where shift: extend(to: iv.index + 1)
         case 126: shift ? extend(to: iv.index - columns) : move(-columns)
         case 125: shift ? extend(to: iv.index + columns) : move(columns)
-        case 53: if multi { select(iv.index) } else { onClose?() }
+        case 53:
+            if marking || multi { select(iv.index) } else { onClose?() }   // select() also ends M mode
         case 36, 76: onDone?()
         case 51 where multi, 117 where multi: iv.trash(selectedURLs)
         default:
             switch key {
             case "a": selectAll()
             case "f": onClose?()
+            case "m":
+                if marking { marking = false; iv.flash("Selection kept (\(selection.count))", seconds: 1) }
+                else { startMarking() }
+            case "q" where marking: walk(to: iv.index - 1)
+            case "w" where marking: walk(to: iv.index + 1)
             case "p" where multi: iv.setFlag(.pick, on: selectedURLs)
             case "x" where multi: iv.setFlag(.reject, on: selectedURLs)
             case "u" where multi: iv.setFlag(.none, on: selectedURLs)
@@ -384,6 +446,7 @@ final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollect
         let u = files[ip.item]
         item.url = u
         item.flag = imageView?.flag(of: u) ?? .none
+        item.isCursor = ip.item == imageView?.index
         item.view.toolTip = (u.path as NSString).abbreviatingWithTildeInPath
         if let cg = ImageCache.thumbs.object(forKey: u as NSURL) {
             item.pic.contents = cg

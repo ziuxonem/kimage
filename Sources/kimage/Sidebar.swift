@@ -42,6 +42,7 @@ final class FolderNode {
 
 final class FolderOutline: NSOutlineView {
     var onDone: (() -> Void)?
+    var onPhotoKey: ((NSEvent) -> Void)?   // Z and \ still reach the photos from the tree
 
     override func keyDown(with e: NSEvent) {
         let plain = e.modifierFlags.intersection([.command, .option, .control]).isEmpty
@@ -65,7 +66,10 @@ final class FolderOutline: NSOutlineView {
         case 53, 36, 76:        // Esc, Return, Enter: back to the image
             onDone?()
         default:
-            if plain, e.charactersIgnoringModifiers?.lowercased() == "e" { onDone?() } else { super.keyDown(with: e) }
+            let key = plain ? e.charactersIgnoringModifiers?.lowercased() : nil
+            if key == "e" { onDone?() }
+            else if key == "z" || key == "\\" { onPhotoKey?(e) }
+            else { super.keyDown(with: e) }
         }
     }
 
@@ -271,6 +275,11 @@ final class RootView: NSView {
         addSubview(sidebar)
 
         imageView.onToggleThumbs = { [weak self] in self?.toggleThumbs() }
+        imageView.onMark = { [weak self] in
+            guard let self, !self.imageView.files.isEmpty else { return }
+            self.showThumbs()
+            self.thumbs.startMarking()
+        }
         imageView.onIndexChanged = { [weak self] i in if self?.thumbsShown == true { self?.thumbs.select(i) } }
         imageView.onFilesChanged = { [weak self] in
             guard let self, self.thumbsShown else { return }
@@ -288,9 +297,20 @@ final class RootView: NSView {
         }
 
         imageView.onToggleSidebar = { [weak self] in self?.toggleFromKey() }
+        imageView.onEmpty = { [weak self] in   // nothing to look at: pick another folder
+            self?.openedForEmpty = true
+            self?.show(focus: true)
+        }
+        sidebar.outline.onPhotoKey = { [weak self] e in
+            self?.imageView.keyDown(with: e)
+            self?.leaveIfRefilled()
+        }
         imageView.onMouseDown = { [weak self] in if self?.openedByKey == true { self?.hide() } }
         imageView.onFolder = { [weak self] dir in if self?.shown == true { self?.sidebar.reveal(dir) } }
-        sidebar.onSelect = { [weak self] dir in self?.imageView.openFolder(dir) }
+        sidebar.onSelect = { [weak self] dir in
+            self?.openedForEmpty = false   // the user chose a folder: keep the tree open for them
+            self?.imageView.openFolder(dir)
+        }
         sidebar.outline.onDone = { [weak self] in self?.hide() }
         sidebar.handle.onDrag = { [weak self] p in
             guard let self else { return }
@@ -333,6 +353,7 @@ final class RootView: NSView {
 
     func hideThumbs() {
         guard thumbsShown else { return }
+        if thumbs.marking { thumbs.select(imageView.index) }   // ends M mode
         thumbsShown = false
         imageView.autoAdvance = true
         thumbs.isHidden = true
@@ -341,7 +362,15 @@ final class RootView: NSView {
     }
 
     // Menu commands reach the photo even while the tree or thumbnails have the keyboard.
-    @objc func undoEdit(_ sender: Any?) { imageView.undoEdit(sender) }
+    @objc func undoEdit(_ sender: Any?) { imageView.undoEdit(sender); leaveIfRefilled() }
+
+    /// Set when the tree opened by itself because nothing was left to show.
+    private var openedForEmpty = false
+
+    /// Z, \ or ⌘Z brought photos back after the tree opened by itself: go back to them.
+    private func leaveIfRefilled() {
+        if openedForEmpty, shown, !imageView.files.isEmpty { hide() }
+    }
     @objc func redoEdit(_ sender: Any?) { imageView.redoEdit(sender) }
     @objc func saveImage(_ sender: Any?) { imageView.saveImage(sender) }
     @objc func toggleSubfolders(_ sender: Any?) { imageView.toggleSubfolders(sender) }
@@ -408,6 +437,7 @@ final class RootView: NSView {
         guard shown else { return }
         shown = false
         openedByKey = false
+        openedForEmpty = false
         if treeFocused {
             // Back to where the keyboard was: the thumbnails if they had it and are still open, else the photo.
             let back: NSResponder = thumbsShown && focusBeforeTree === thumbs.grid ? thumbs.grid : imageView

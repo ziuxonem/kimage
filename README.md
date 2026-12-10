@@ -6,6 +6,36 @@
 
 Kimage opens a photo and shows nothing but the photo: no title bar, toolbar, buttons or status bar. Everything is a key. A folder tree and a thumbnail strip slide in when you ask for them. It is pure Swift/AppKit with no third-party dependencies, and it is built to stay fast on folders of thousands of large photos.
 
+## What makes Kimage different
+
+### Select a run of photos without holding ⇧
+
+Culling often means taking a handful of shots in a row, except the one where someone blinked. Press <kbd>M</kbd> and the arrow keys select as they move, with no finger parked on ⇧. Went one too far? Step back with <kbd>←</kbd> (that changes nothing), tap <kbd>Space</kbd> to take that photo out, and keep going. One <kbd>P</kbd>, <kbd>X</kbd> or <kbd>D</kbd> then handles them all.
+
+<p align="center"><img src="pics/select-m.svg" width="760" alt="M mode step by step: M starts at photo 4, three right arrows add 5, 6 and 7, left arrow steps back to 6, Space takes 6 out, two right arrows add 8, and P picks 4, 5, 7 and 8"></p>
+
+### Culling that keeps moving
+
+<kbd>P</kbd> or <kbd>X</kbd> flags a photo and moves straight on to the next, so a folder becomes one steady run of keystrokes. <kbd>Z</kbd> takes back the last flag and returns to that photo. The flags are ordinary Finder tags, not entries in a catalog: they show in Finder, survive renames, and Spotlight can find them. When a folder or filter runs out of photos, the folder tree opens with the keyboard already in it, so the next folder is one arrow key away.
+
+### Look-alikes side by side
+
+Sort by **Similarity** and Apple's Vision framework puts near-duplicates next to each other: the frames of a burst, or the same view taken three times. Keep the best one and reject the rest without hunting for them.
+
+### Straighten by drawing the horizon
+
+Press <kbd>H</kbd> and drag along anything that should be level, such as the horizon or a roofline. Use <kbd>V</kbd> for something that should stand upright, like a wall or a lamppost. Kimage rotates the photo and crops it so that no empty corners show. There is no slider to fiddle with.
+
+### Nothing is lost
+
+Saving an edit moves the original to the Trash instead of overwriting it, so it can always be put back. Photos you delete go to the Trash too, and <kbd>⌘Z</kbd> brings them back.
+
+### Blackout
+
+Someone walks up to your screen? Press <kbd>B</kbd> and the whole window becomes this calm lake. The sidebar, thumbnails, file names and even the window's name in the Dock are gone, and every key except <kbd>B</kbd> is ignored. Press <kbd>B</kbd> again and you are back exactly where you were.
+
+<p align="center"><img src="pics/blackout.jpg" width="360" alt="The blackout picture: a lake at dusk with mountains and pine trees"></p>
+
 ## Features
 
 ### Viewing
@@ -18,15 +48,18 @@ Kimage opens a photo and shows nothing but the photo: no title bar, toolbar, but
 - Move the pointer to the left edge, or press **E**, to show the folder tree. It opens at the current folder.
 - With **E** the keyboard goes into the tree: ↑/↓ move, → expands (or steps into the first subfolder), ← collapses (or goes to the parent). Return, Esc or E go back to the photo.
 - Drag its edge to change its width.
+- When there is nothing left to show (the folder has no photos, its last photo went to the Trash, or the filter leaves none), the sidebar opens with the keyboard in it so you can go straight to another folder. **Z**, **\\** and **⌘Z** still work there; when they bring photos back, the sidebar closes again.
 
 ### Thumbnails pane
 - **F** opens a thumbnail pane on the right and moves the keyboard into it. The arrows move through the thumbnails while the main view shows the photo large; every other key works as usual. Return goes back to the photo, and Esc or F close the pane.
 - Thumbnails come from the preview stored in each file when there is one, and are made only for the cells on screen.
 - **Selecting several photos:** ⇧ with the arrow keys or ⇧-click selects a range, ⌘-click or ⌃-click adds or removes one, and A (or ⌘A) selects all. Pick, reject, unflag and Trash then act on the whole selection.
+- **M** selects without holding ⇧, starting from the current photo ("Selecting" shows under the filter bar). Moving forward (→, ↓) adds each photo you move onto; moving back (←, ↑) changes nothing. **Space** takes the photo you're on out of the selection (or puts it back). So to leave one out, go past it, step back onto it, press Space, and carry on. A photo that isn't selected shows only an outline. P, X, U or D act on the selection and end it; M again stops but keeps the selection; Esc drops it. M also works from the photo view, opening the pane first.
 - Drag its left edge to change its width, and hover a thumbnail to see its path.
 
 ### Picks and rejects
 - **P** picks, **X** rejects and **U** unflags, as in Lightroom. Without the thumbnail pane, Kimage moves on to the next photo after P or X.
+- **Z** undoes the last flag change, even one made to a whole selection, and goes back to that photo. Press it again to go further back. The history is cleared when you open another folder.
 - Flags are saved as Finder tags ("Pick" and "Reject"), so they show in Finder, survive renames and are kept when you edit a photo.
 - **Filter** with the bar at the top of the thumbnail pane, or **\\** to cycle: All → Picked → Unflagged → Rejected. Each shows its count.
 
@@ -57,6 +90,9 @@ Kimage opens a photo and shows nothing but the photo: no title bar, toolbar, but
 - Right-click the photo, a thumbnail or a folder in the sidebar and choose **Show in Finder**. A right-click inside a selection of several thumbnails shows them all.
 - **⇧⌘R** does the same from the keyboard: for the folder selected in the sidebar while it has the keyboard, else the selected thumbnails, else the photo.
 
+### Blackout
+- Press **B** to hide everything at once: the window shows only a plain landscape picture, so it looks like an ordinary photo is open. The sidebar, thumbnails, file names and the window title are all hidden, and other keys do nothing. Press **B** again to come back exactly where you were.
+
 ## Keyboard shortcuts
 
 | Action | Keys |
@@ -67,7 +103,9 @@ Kimage opens a photo and shows nothing but the photo: no title bar, toolbar, but
 | Folder sidebar | E |
 | Thumbnails pane | F |
 | Select several (thumbnails) | ⇧-arrows, ⇧-click, ⌘- or ⌃-click, A |
+| Select without ⇧ / stop | M, then → adds, ← goes back, Space removes / M (Esc cancels) |
 | Pick / reject / unflag | P / X / U |
+| Undo the last flag | Z |
 | Filter by flag | \\ |
 | Include subfolders | S |
 | Sort / reverse | O / ⇧O |
@@ -77,6 +115,7 @@ Kimage opens a photo and shows nothing but the photo: no title bar, toolbar, but
 | Apply | Return |
 | Save / undo / redo | ⌘S / ⌘Z / ⇧⌘Z |
 | Show in Finder | ⇧⌘R or right-click |
+| Blackout / back | B |
 | Full screen | double-click or ⌃⌘F |
 | Help | ? |
 | Cancel, or quit | Esc |
@@ -104,7 +143,7 @@ The build uses a shared Swift module cache at `~/may/app/swift-module-cache`, wh
 
 To make a release build, run `scripts/release.sh`. It builds one universal app for Apple silicon and Intel, signs it ad hoc and zips it to `.build/dist/Kimage-<version>.zip`. The version comes from `Resources/Info.plist`.
 
-The icon is drawn in code by `scripts/make_icon.swift`, which writes `Resources/AppIcon.icns` and `pics/icon.png`.
+The icon is drawn in code by `scripts/make_icon.swift`, which writes `Resources/AppIcon.icns` and `pics/icon.png`. The selection diagram comes from `python3 scripts/select_diagram.py pics/select-m.svg`.
 
 ## License
 
