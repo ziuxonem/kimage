@@ -132,7 +132,7 @@ final class FilterBar: NSView {
     }
 }
 
-// MARK: - Sort line: "Sort: Date ↑", click for the menu (or press O / ⇧O)
+// MARK: - Sort line: "Sort: Date ↑", click for the menu (or press L / ⇧L)
 
 final class SortBar: NSView {
     var mode = SortMode.name { didSet { needsDisplay = true } }
@@ -294,7 +294,7 @@ final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollect
         select(iv.index)       // start fresh from the shown photo
         anchor = iv.index
         marking = true
-        iv.flash("Selecting: → adds · ← goes back · Space removes · P/X/U/D act on it · M stops · Esc cancels", seconds: 2.5)
+        iv.flash("Selecting: → adds · ← goes back · Space removes · P/O/U/D act on it · M stops · Esc cancels", seconds: 2.5)
     }
     private var keepSelection = false      // set while we move the shown photo inside a multi-selection
 
@@ -387,18 +387,27 @@ final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollect
         return max(1, Int(usable / (Self.cell + Self.gap)))
     }
 
-    /// ↑/↓ move by a row, ⇧ extends (or M, without holding ⇧), A selects all; P/X/U and D/⌫ act on the whole selection;
+    /// ↑/↓ move by a row, ⇧ extends (or M, without holding ⇧), A selects all; P/O/X/U and D/⌫ act on the whole selection;
     /// Esc first drops a multi-selection, then closes; Return goes back to the photo; other keys work as on the photo.
+    /// A key typed while the folder tree has the keyboard: act as if the thumbnails had it.
+    func handle(_ e: NSEvent) {
+        if !handleKey(e) { imageView?.keyDown(with: e) }
+    }
+
     private func handleKey(_ e: NSEvent) -> Bool {
         guard let iv = imageView,
               e.modifierFlags.intersection([.command, .option, .control]).isEmpty else { return false }
         if !iv.isIdle { iv.keyDown(with: e); return true }   // crop/straighten/effect keys
         let shift = e.modifierFlags.contains(.shift)
         let key = e.charactersIgnoringModifiers?.lowercased() ?? ""
+        if iv.helpShown, key != "?", key != "/" {   // any key closes the help; Esc only that
+            iv.helpShown = false
+            if e.keyCode == 53 { return true }
+        }
         let multi = selection.count > 1
             || (!selection.isEmpty && !selection.contains(iv.index))   // after M skips: act on the selection, not the shown photo
         // Anything that acts on the selection, or leaves the pane, ends M mode.
-        if marking, [36, 76, 51, 117].contains(e.keyCode) || ["p", "x", "u", "d", "f"].contains(key) { marking = false }
+        if marking, [36, 76, 51, 117].contains(e.keyCode) || ["p", "o", "x", "u", "d", "f"].contains(key) { marking = false }
         switch e.keyCode {
         case 123 where marking: walk(to: iv.index - 1)
         case 124 where marking: walk(to: iv.index + 1)
@@ -423,7 +432,7 @@ final class ThumbPane: NSVisualEffectView, NSCollectionViewDataSource, NSCollect
             case "q" where marking: walk(to: iv.index - 1)
             case "w" where marking: walk(to: iv.index + 1)
             case "p" where multi: iv.setFlag(.pick, on: selectedURLs)
-            case "x" where multi: iv.setFlag(.reject, on: selectedURLs)
+            case "x" where multi, "o" where multi: iv.setFlag(.reject, on: selectedURLs)
             case "u" where multi: iv.setFlag(.none, on: selectedURLs)
             case "d" where multi: iv.trash(selectedURLs)
             default: iv.keyDown(with: e)

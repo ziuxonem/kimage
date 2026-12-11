@@ -3,21 +3,44 @@ import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
 
-let keyHelp = """
-←/→ or Q/W  previous / next      Home/End  first / last
-⌫ or D  move to Trash (⌘Z puts it back)
-E  folder sidebar (↑/↓ move, ←/→ collapse/expand, Esc/Return back); or move the pointer to the left edge
-C  crop: drag a box or its corners · ←/→ ratio · X portrait/landscape · Return apply
-H / V  straighten: drag along a line that should be horizontal / vertical
-S  include photos in subfolders (on/off)
-O / ⇧O  sort: Name → Date → Size → Ratio → Similarity / reverse
-T  effects (Photos filters): ←/→ or 0–9 choose · Return apply
-P / X / U  pick / reject / unflag (whole selection in the thumbnails: ⇧-arrows/click, ⌘/⌃-click, A) · Z undo the last flag
-M  select without ⇧: → adds, ← goes back, Space removes (or re-adds) the photo; M again stops, Esc cancels      \\  filter: All → Picked → Unflagged → Rejected
-F  thumbnails pane (arrows move, other keys work as usual; Return back, Esc/F close)
-⇧⌘R or right-click  Show in Finder      R / ⇧R  rotate 90°      double-click or ⌃⌘F  full screen      ⌘S  save      ⌘Z / ⇧⌘Z  undo / redo
-B  blackout: show a harmless picture instead (B again to come back)      Esc  cancel the current mode, or quit
-"""
+/// The key list shown by ? and on the start screen: sections of (keys, what they do).
+struct HelpSection { let title: String; let rows: [(keys: String, what: String)] }
+let keyHelp: [HelpSection] = [
+    HelpSection(title: "Browse", rows: [
+        ("← →  Q W", "previous / next photo (also ↑ ↓, Space, scrolling, Page Up and Down)"),
+        ("Home  End", "first / last photo"),
+        ("L  ⇧L", "sort: Name → Date → Size → Ratio → Similarity / reverse"),
+        ("\\", "filter: All → Picked → Unflagged → Rejected"),
+        ("S", "include photos in subfolders (on/off)"),
+    ]),
+    HelpSection(title: "Panes", rows: [
+        ("E", "folder tree: arrows move, ← → fold, Esc or Return back; other keys act on the photos"),
+        ("F", "thumbnails: arrows move, Return back, Esc or F close"),
+        ("⇧-arrows  A", "select a range / all (also ⇧-click, ⌘-click)"),
+        ("M", "select without ⇧: → adds, ← goes back, Space removes; M stops, Esc cancels"),
+    ]),
+    HelpSection(title: "Cull", rows: [
+        ("P  O  U", "pick / reject (or X) / unflag the photo or the selection"),
+        ("Z", "undo the last flag"),
+        ("⌫  D", "move to Trash (⌘Z puts it back)"),
+        ("⇧⌘⌫", "move all rejected photos to Trash"),
+    ]),
+    HelpSection(title: "Edit", rows: [
+        ("C", "crop: drag a box or its corners, ← → ratio, X portrait/landscape, Return apply"),
+        ("H  V", "straighten: drag along a line that should be horizontal / vertical"),
+        ("R  ⇧R", "rotate 90° right / left"),
+        ("T", "effects: ← → or 0–9 choose, Return apply"),
+        ("⌘S", "save"),
+        ("⌘Z  ⇧⌘Z", "undo / redo"),
+    ]),
+    HelpSection(title: "Window", rows: [
+        ("⇧⌘R", "Show in Finder (or right-click)"),
+        ("⌃⌘F", "full screen (or double-click)"),
+        ("B", "blackout: a harmless picture instead (B again to come back)"),
+        ("?", "this help (any key closes it)"),
+        ("Esc", "cancel the current mode, or quit"),
+    ]),
+]
 
 /// The filters macOS Photos offers, provided by Core Image (first available name wins).
 let photoEffects: [(name: String, filter: String?)] = [
@@ -104,6 +127,8 @@ final class ImageView: NSView {
     var onSortChanged: (() -> Void)?
     func count(_ f: PhotoFilter) -> Int { allFiles.reduce(0) { $0 + (f.passes(flag(of: $1)) ? 1 : 0) } }
     var isIdle: Bool { mode == .view }
+    /// Width over height of the photo on screen (nil when there is none).
+    var photoAspect: CGFloat? { (image ?? placeholder).map { CGFloat($0.width) / CGFloat($0.height) } }
     private(set) var index = 0
     private var image: CGImage? {
         didSet { refreshLayer(); needsLayout = true; overlay.needsDisplay = true }
@@ -139,6 +164,8 @@ final class ImageView: NSView {
     private var effectBase: CIImage?       // screen-sized copy used for live previews
     private var effectPreview: CGImage?
     private var hud: String?
+    /// The ? key list, shown until a key or a click.
+    var helpShown = false { didSet { if helpShown != oldValue { overlay.needsDisplay = true } } }
     private var hudToken = 0
     private var discardArmed = false
 
@@ -391,7 +418,7 @@ final class ImageView: NSView {
     /// Flag changes Z takes back, newest last: each file with the flag it had before. Cleared when another folder opens.
     private var flagHistory: [[(url: URL, old: Flag)]] = []
 
-    /// Z: put back the flags the last P / X / U changed, and show that photo again.
+    /// Z: put back the flags the last P / O / X / U changed, and show that photo again.
     func undoFlag() {
         guard let batch = flagHistory.popLast() else { return flash("No flag change to undo", seconds: 1.2) }
         var failed = 0
@@ -488,6 +515,7 @@ final class ImageView: NSView {
     }
 
     private func finishLoad(_ u: URL, _ d: Decoded, fit: Bool) {
+        let firstPhoto = lastShown == nil
         url = u
         lastShown = u
         placeholder = nil
@@ -500,7 +528,7 @@ final class ImageView: NSView {
         window?.title = u.lastPathComponent
         if !recursive || currentFolder == nil { currentFolder = u.deletingLastPathComponent() }
         onFolder?(currentFolder ?? u.deletingLastPathComponent())
-        if fit { fitWindow() }
+        if fit && firstPhoto { fitWindow() }   // size to the photo only once: after that the window keeps the size the user gave it
         prefetch(around: index)
     }
 
@@ -563,6 +591,30 @@ final class ImageView: NSView {
     func step(_ d: Int) {
         guard !files.isEmpty else { return }
         go(to: (index + d + files.count) % files.count)
+    }
+
+    /// Scrolling over the photo steps through the folder, the way the same gesture moves through
+    /// the thumbnails: content up (wheel down, or two fingers up with natural scrolling) is the next photo.
+    /// A wheel steps once per notch; a trackpad once per `scrollStep` points, ignoring momentum,
+    /// and it stops at the first and last photo instead of wrapping around.
+    private var scrollSum: CGFloat = 0
+    private let scrollStep: CGFloat = 40
+    override func scrollWheel(with e: NSEvent) {
+        guard isIdle, !files.isEmpty else { return }
+        let dy = e.scrollingDeltaY, dx = e.scrollingDeltaX
+        let d = abs(dy) >= abs(dx) ? dy : dx
+        if !e.hasPreciseScrollingDeltas {
+            if d != 0 { go(to: min(max(index + (d < 0 ? 1 : -1), 0), files.count - 1)) }
+            return
+        }
+        if e.phase == .began { scrollSum = 0 }
+        guard e.momentumPhase.isEmpty else { return }
+        scrollSum += d
+        while abs(scrollSum) >= scrollStep {
+            let forward = scrollSum < 0
+            scrollSum += forward ? scrollStep : -scrollStep
+            go(to: min(max(index + (forward ? 1 : -1), 0), files.count - 1))
+        }
     }
 
     private func fitWindow() {
@@ -663,6 +715,11 @@ final class ImageView: NSView {
         let shift = e.modifierFlags.contains(.shift)
         let ch = e.charactersIgnoringModifiers ?? ""
         let key = ch == "R" ? "R" : ch.lowercased()
+        // Any key closes the help; Esc only closes it, other keys then do their job.
+        if helpShown, key != "?", key != "/" {
+            helpShown = false
+            if e.keyCode == 53 { return }
+        }
 
         // Previous / next: photos normally, options inside crop and effect modes.
         var dir = 0
@@ -704,19 +761,20 @@ final class ImageView: NSView {
         case "e": mode = .view; onToggleSidebar?()
         case "t": toggle(.effect)
         case "s": toggleRecursive()
-        case "o":
+        case "l":
             if shift { setSort(sortMode, reverse: !sortReverse) }
             else { setSort(SortMode(rawValue: (sortMode.rawValue + 1) % SortMode.allCases.count)!, reverse: sortReverse) }
         case "p": setFlag(.pick)
         case "u": setFlag(.none)
         case "z": mode = .view; undoFlag()
         case "x": if mode == .crop { ratioFlip.toggle(); fitCropToRatio() } else { setFlag(.reject) }
+        case "o": setFlag(.reject)                    // next to P, so picking and rejecting stay under one hand
         case "\\": setFilter(PhotoFilter(rawValue: (filter.rawValue + 1) % PhotoFilter.allCases.count)!)
         case "r": rotate(clockwise: !shift)
         case "R": rotate(clockwise: false)
         case "f": mode = .view; onToggleThumbs?()
         case "m": mode = .view; onMark?()
-        case "?", "/": flash(keyHelp, seconds: 8)
+        case "?", "/": hud = nil; helpShown.toggle()
         default: super.keyDown(with: e)
         }
     }
@@ -818,6 +876,7 @@ final class ImageView: NSView {
     }
 
     override func mouseDown(with e: NSEvent) {
+        helpShown = false
         onMouseDown?()
         let p = convert(e.locationInWindow, from: nil)
         switch mode {
@@ -964,8 +1023,24 @@ final class ImageView: NSView {
 
     @objc func toggleSubfolders(_ sender: Any?) { toggleRecursive() }
 
+    /// File → Move Rejected to Trash (⇧⌘⌫): every rejected photo in the folder (and subfolders when S is on),
+    /// whatever the filter shows. Asks first; ⌘Z puts them all back.
+    @objc func trashRejected(_ sender: Any?) {
+        let rejected = allFiles.filter { flag(of: $0) == .reject }
+        guard !rejected.isEmpty else { return flash("No rejected photos here", seconds: 1.2) }
+        let alert = NSAlert()
+        let n = rejected.count
+        alert.messageText = "Move \(n) rejected photo\(n == 1 ? "" : "s") to the Trash?"
+        alert.informativeText = (recursive ? "In this folder and its subfolders. " : "") + "⌘Z puts them back."
+        alert.addButton(withTitle: "Move to Trash")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        trash(rejected)
+    }
+
     @objc func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(toggleSubfolders(_:)) { item.state = recursive ? .on : .off }
+        if item.action == #selector(trashRejected(_:)) { return allFiles.contains { flag(of: $0) == .reject } }
         return true
     }
 
@@ -1141,7 +1216,7 @@ final class ImageView: NSView {
         if image == nil && files.isEmpty {
             let para = NSMutableParagraphStyle()
             para.alignment = .center
-            let text: String
+            var text = ""
             if scanning {
                 text = "Looking for photos in subfolders…"
             } else if let dir = currentFolder {
@@ -1149,7 +1224,7 @@ final class ImageView: NSView {
                     ? "No images in “\(dir.lastPathComponent)”" + (recursive ? " or its subfolders" : "")
                     : "No \(filter.name.lowercased()) photos in “\(dir.lastPathComponent)” — press \\ to change the filter"
             } else {
-                text = "Drop an image here or press ⌘O\n\n" + keyHelp
+                drawHelp(card: false, heading: "Drop an image here or press ⌘O")
             }
             let str = NSAttributedString(string: text, attributes: [
                 .font: NSFont.systemFont(ofSize: 12, weight: .medium),
@@ -1214,6 +1289,108 @@ final class ImageView: NSView {
         }
         drawStatus()
         if let text = hud ?? modeHint { drawPill(text) }
+        if helpShown { drawHelp(card: true) }
+    }
+
+    /// The key list as aligned tables (keys right-aligned, then what they do), one per section,
+    /// flowed into as many columns as fit. On a dark card for ?, plain and dimmer on the start screen.
+    private func drawHelp(card: Bool, heading: String? = nil) {
+        let alpha: CGFloat = card ? 1 : 0.55
+        let pad: CGFloat = card ? 22 : 0, gap: CGFloat = 32
+        let headingStr = heading.map {
+            NSAttributedString(string: $0, attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .semibold),
+                                                        .foregroundColor: NSColor(white: 1, alpha: 0.75 * alpha)])
+        }
+        let headingH: CGFloat = headingStr.map { ceil($0.size().height) + 18 } ?? 0
+        let availW = bounds.width - 40 - 2 * pad
+        let availH = bounds.height - 40 - 2 * pad - headingH
+
+        var chosen: (cols: [NSAttributedString], colW: CGFloat, tableH: CGFloat)?
+        for fs: CGFloat in [12.5, 11.5, 10.5, 9.5] {
+            let keyFont = NSFont.systemFont(ofSize: fs, weight: .semibold)
+            let keyW = ceil(keyHelp.flatMap(\.rows).map {
+                NSAttributedString(string: $0.keys, attributes: [.font: keyFont]).size().width
+            }.max() ?? 0)
+            let colW = keyW + 14 + fs * 22
+            let n = max(1, min(3, Int((availW + gap) / (colW + gap))))
+            let sections = keyHelp.map { helpTable($0, first: true, fontSize: fs, keyWidth: keyW, alpha: alpha) }
+            let heights = sections.map {
+                ceil($0.boundingRect(with: NSSize(width: colW, height: 10_000),
+                                     options: [.usesLineFragmentOrigin, .usesFontLeading]).height)
+            }
+            // Fill columns in order, moving on once a column passes its share of the total.
+            let target = heights.reduce(0, +) / CGFloat(n)
+            var groups: [[Int]] = [[]], used: CGFloat = 0
+            for (i, h) in heights.enumerated() {
+                if !groups[groups.count - 1].isEmpty, groups.count < n, used + h / 2 > target { groups.append([]); used = 0 }
+                groups[groups.count - 1].append(i); used += h
+            }
+            // Each column is one text, so the space above a section title applies (it doesn't at the top).
+            let cols = groups.map { g -> NSAttributedString in
+                let col = NSMutableAttributedString()
+                for (k, i) in g.enumerated() {
+                    if k > 0 { col.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: fs)])) }
+                    col.append(helpTable(keyHelp[i], first: k == 0, fontSize: fs, keyWidth: keyW, alpha: alpha))
+                }
+                return col
+            }
+            let tableH = cols.map {
+                ceil($0.boundingRect(with: NSSize(width: colW, height: 10_000),
+                                     options: [.usesLineFragmentOrigin, .usesFontLeading]).height)
+            }.max() ?? 0
+            chosen = (cols, colW, tableH)
+            if tableH <= availH { break }
+        }
+        guard let c = chosen else { return }
+        let tableW = CGFloat(c.cols.count) * c.colW + CGFloat(c.cols.count - 1) * gap
+        let totalH = headingH + c.tableH
+        var top = bounds.midY + totalH / 2
+        if card {
+            let box = NSRect(x: bounds.midX - tableW / 2 - pad, y: top - totalH - pad,
+                             width: tableW + 2 * pad, height: totalH + 2 * pad)
+            NSColor(white: 0.08, alpha: 0.9).setFill()
+            NSBezierPath(roundedRect: box, xRadius: 12, yRadius: 12).fill()
+        }
+        if let h = headingStr {
+            let sz = h.size()
+            h.draw(at: NSPoint(x: bounds.midX - sz.width / 2, y: top - sz.height))
+            top -= headingH
+        }
+        for (i, col) in c.cols.enumerated() {
+            let x = bounds.midX - tableW / 2 + CGFloat(i) * (c.colW + gap)
+            // Text starts at the rect's top; the slack below keeps a measuring rounding from clipping the last line.
+            col.draw(with: NSRect(x: x, y: top - c.tableH - 40, width: c.colW, height: c.tableH + 40),
+                     options: [.usesLineFragmentOrigin, .usesFontLeading])
+        }
+    }
+
+    private func helpTable(_ sec: HelpSection, first: Bool, fontSize fs: CGFloat, keyWidth keyW: CGFloat,
+                           alpha: CGFloat) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let title = NSMutableParagraphStyle()
+        title.paragraphSpacingBefore = first ? 0 : fs * 1.1
+        title.paragraphSpacing = fs * 0.35
+        out.append(NSAttributedString(string: sec.title.uppercased() + "\n", attributes: [
+            .font: NSFont.systemFont(ofSize: fs - 1.5, weight: .bold), .kern: 0.8,
+            .foregroundColor: NSColor.controlAccentColor.withAlphaComponent(0.9 * alpha), .paragraphStyle: title,
+        ]))
+        let row = NSMutableParagraphStyle()
+        row.tabStops = [NSTextTab(textAlignment: .right, location: keyW), NSTextTab(textAlignment: .left, location: keyW + 14)]
+        row.headIndent = keyW + 14   // wrapped descriptions stay in their column
+        row.paragraphSpacing = fs * 0.3
+        row.lineBreakMode = .byWordWrapping
+        for (i, r) in sec.rows.enumerated() {
+            let end = i == sec.rows.count - 1 ? "" : "\n"
+            out.append(NSAttributedString(string: "\t" + r.keys, attributes: [
+                .font: NSFont.systemFont(ofSize: fs, weight: .semibold),
+                .foregroundColor: NSColor(white: 1, alpha: alpha), .paragraphStyle: row,
+            ]))
+            out.append(NSAttributedString(string: "\t" + r.what + end, attributes: [
+                .font: NSFont.systemFont(ofSize: fs),
+                .foregroundColor: NSColor(white: 1, alpha: 0.72 * alpha), .paragraphStyle: row,
+            ]))
+        }
+        return out
     }
 }
 
@@ -1307,6 +1484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item("Open…", #selector(AppDelegate.openDocument(_:)), "o"),
             item("Save", #selector(ImageView.saveImage(_:)), "s"),
             item("Show in Finder", #selector(RootView.showInFinder(_:)), "r", [.command, .shift]),
+            item("Move Rejected to Trash…", #selector(ImageView.trashRejected(_:)), "\u{8}", [.command, .shift]),
             item("Close", #selector(NSWindow.performClose(_:)), "w"),
         ])
         menu("Edit", [
@@ -1317,6 +1495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu("View", [
             item("Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
             item("Include Subfolders", #selector(ImageView.toggleSubfolders(_:)), ""),
+            item("Select (M) When Thumbnails Open", #selector(RootView.toggleAutoMark(_:)), ""),
             item("Blackout", #selector(AppDelegate.toggleBlackout(_:)), "b", []),
         ])
         NSApp.mainMenu = main

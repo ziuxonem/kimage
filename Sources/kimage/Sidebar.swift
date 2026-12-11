@@ -36,13 +36,71 @@ final class FolderNode {
         children = kids
         return kids
     }
+
+    /// List a loaded folder again, keeping the nodes of subfolders that are still there (so their
+    /// expanded state survives). Returns whether the list of subfolders changed.
+    func relist(keep: String?) -> Bool {
+        guard let old = children else { return false }
+        children = nil
+        let byPath = Dictionary(old.map { ($0.url.path, $0) }, uniquingKeysWith: { a, _ in a })
+        let merged = loadChildren(keep: keep).map { byPath[$0.url.path] ?? $0 }
+        children = merged
+        return merged.map(\.url.path) != old.map(\.url.path)
+    }
+
+    /// This node and every loaded folder below it.
+    var loadedSubtree: [FolderNode] { [self] + (children ?? []).flatMap(\.loadedSubtree) }
+}
+
+// MARK: - Disk watcher: FSEvents reports which folders changed (coalesced, on the main queue)
+
+final class FolderWatcher {
+    private var stream: FSEventStreamRef?
+    private(set) var path: String?
+    /// Changed folders; `rescan` means events were dropped and everything below must be read again.
+    var onChange: (([(path: String, rescan: Bool)]) -> Void)?
+
+    func watch(_ path: String) {
+        guard path != self.path else { return }
+        stop()
+        self.path = path
+        var ctx = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
+                                       retain: nil, release: nil, copyDescription: nil)
+        let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
+            guard let info else { return }
+            let me = Unmanaged<FolderWatcher>.fromOpaque(info).takeUnretainedValue()
+            let list = unsafeBitCast(paths, to: NSArray.self) as? [String] ?? []
+            let rescanMask = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)
+            let events = list.prefix(count).enumerated().map { i, p in
+                (path: p.count > 1 && p.hasSuffix("/") ? String(p.dropLast()) : p, rescan: flags[i] & rescanMask != 0)
+            }
+            me.onChange?(events)
+        }
+        guard let s = FSEventStreamCreate(nil, callback, &ctx, [path] as CFArray,
+                                          FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.5,
+                                          FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes)) else { return }
+        FSEventStreamSetDispatchQueue(s, .main)
+        FSEventStreamStart(s)
+        stream = s
+    }
+
+    func stop() {
+        guard let s = stream else { return }
+        FSEventStreamStop(s)
+        FSEventStreamInvalidate(s)
+        FSEventStreamRelease(s)
+        stream = nil
+        path = nil
+    }
+
+    deinit { stop() }
 }
 
 // MARK: - Outline with Finder-like arrow keys
 
 final class FolderOutline: NSOutlineView {
     var onDone: (() -> Void)?
-    var onPhotoKey: ((NSEvent) -> Void)?   // Z and \ still reach the photos from the tree
+    var onPhotoKey: ((NSEvent) -> Void)?   // every key but the arrows acts on the photos, not the tree
 
     override func keyDown(with e: NSEvent) {
         let plain = e.modifierFlags.intersection([.command, .option, .control]).isEmpty
@@ -63,13 +121,13 @@ final class FolderOutline: NSOutlineView {
             } else if let p = parent(forItem: item) {
                 select(p)
             }
+        case 123...126:         // ↑ ↓ (and ←/→ with modifiers): move in the tree
+            super.keyDown(with: e)
         case 53, 36, 76:        // Esc, Return, Enter: back to the image
             onDone?()
         default:
-            let key = plain ? e.charactersIgnoringModifiers?.lowercased() : nil
-            if key == "e" { onDone?() }
-            else if key == "z" || key == "\\" { onPhotoKey?(e) }
-            else { super.keyDown(with: e) }
+            if plain, e.charactersIgnoringModifiers?.lowercased() == "e" { onDone?() }
+            else { onPhotoKey?(e) }   // P, O, Space, ⌫…: act on the photo (or the thumbnails) right away
         }
     }
 
@@ -111,9 +169,11 @@ final class Sidebar: NSVisualEffectView, NSOutlineViewDataSource, NSOutlineViewD
         return i
     }()
     var onSelect: ((URL) -> Void)?
+    private let watcher = FolderWatcher()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        watcher.onChange = { [weak self] events in self?.diskChanged(events) }
         material = .sidebar
         blendingMode = .withinWindow
         state = .active
@@ -123,6 +183,7 @@ final class Sidebar: NSVisualEffectView, NSOutlineViewDataSource, NSOutlineViewD
         outline.addTableColumn(col)
         outline.outlineTableColumn = col
         outline.headerView = nil
+        outline.allowsTypeSelect = false   // typing a letter must not jump to a folder: only the arrows move
         outline.style = .plain
         outline.rowHeight = 20
         outline.intercellSpacing = NSSize(width: 0, height: 0)
@@ -164,6 +225,7 @@ final class Sidebar: NSVisualEffectView, NSOutlineViewDataSource, NSOutlineViewD
         if root?.url.path != rootPath {
             root = FolderNode(URL(fileURLWithPath: rootPath))
             outline.reloadData()
+            watcher.watch(rootPath)
         }
         guard var node = root else { return }
         suppress = true
@@ -187,6 +249,43 @@ final class Sidebar: NSVisualEffectView, NSOutlineViewDataSource, NSOutlineViewD
             let h = scroll.contentView.bounds.height
             outline.scroll(NSPoint(x: 0, y: max(0, outline.rect(ofRow: r).midY - h / 2)))
         }
+    }
+
+    /// Folders were added, removed or renamed on disk: list the affected folders that are loaded again,
+    /// keeping what is expanded and selected (without opening anything).
+    private func diskChanged(_ events: [(path: String, rescan: Bool)]) {
+        var changed: [FolderNode] = []
+        for e in events {
+            guard let node = loadedNode(at: e.path) else { continue }
+            for n in e.rescan ? node.loadedSubtree : [node] where n.relist(keep: revealPath) && !changed.contains(where: { $0 === n }) {
+                changed.append(n)
+            }
+        }
+        guard !changed.isEmpty else { return }
+        let selected = outline.item(atRow: outline.selectedRow) as? FolderNode
+        suppress = true
+        defer { suppress = false }
+        for n in changed where n === root || outline.row(forItem: n) >= 0 {
+            outline.reloadItem(n, reloadChildren: true)
+        }
+        if let selected, case let r = outline.row(forItem: selected), r >= 0 {
+            outline.selectRowIndexes([r], byExtendingSelection: false)
+        }
+    }
+
+    /// The node for `path` if it and all folders above it are loaded.
+    private func loadedNode(at path: String) -> FolderNode? {
+        guard let root else { return nil }
+        let rootPath = root.url.path
+        if path == rootPath { return root }
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        guard path.hasPrefix(prefix) else { return nil }
+        var node = root
+        for comp in path.dropFirst(prefix.count).split(separator: "/") {
+            guard let next = node.children?.first(where: { $0.url.lastPathComponent == comp }) else { return nil }
+            node = next
+        }
+        return node
     }
 
     // Data source
@@ -257,10 +356,7 @@ final class RootView: NSView {
     private(set) var shown = false
     private var openedByKey = false
     let thumbs = ThumbPane(frame: NSRect(x: 0, y: 0, width: 236, height: 600))
-    private var thumbWidth: CGFloat = {
-        let w = UserDefaults.standard.double(forKey: "thumbWidth")
-        return w > 0 ? w : 236
-    }()
+    private var thumbWidth: CGFloat = 236   // set to fit the photo each time the pane opens; dragging changes it until then
     private(set) var thumbsShown = false
 
     init(imageView: ImageView) {
@@ -278,7 +374,7 @@ final class RootView: NSView {
         imageView.onMark = { [weak self] in
             guard let self, !self.imageView.files.isEmpty else { return }
             self.showThumbs()
-            self.thumbs.startMarking()
+            if !self.thumbs.marking { self.thumbs.startMarking() }   // opening may already have started it
         }
         imageView.onIndexChanged = { [weak self] i in if self?.thumbsShown == true { self?.thumbs.select(i) } }
         imageView.onFilesChanged = { [weak self] in
@@ -292,7 +388,6 @@ final class RootView: NSView {
         thumbs.handle.onDrag = { [weak self] p in
             guard let self else { return }
             self.thumbWidth = min(max(self.bounds.width - self.convert(p, from: nil).x, 120), 640)
-            UserDefaults.standard.set(Double(self.thumbWidth), forKey: "thumbWidth")
             self.needsLayout = true
         }
 
@@ -302,8 +397,11 @@ final class RootView: NSView {
             self?.show(focus: true)
         }
         sidebar.outline.onPhotoKey = { [weak self] e in
-            self?.imageView.keyDown(with: e)
-            self?.leaveIfRefilled()
+            guard let self else { return }
+            if self.thumbsShown { self.thumbs.handle(e) } else { self.imageView.keyDown(with: e) }
+            self.leaveIfRefilled()
+            // Crop, straighten and the like need the keyboard (the arrows above all): give it to the photo.
+            if self.treeFocused, !self.imageView.isIdle { self.hide() }
         }
         imageView.onMouseDown = { [weak self] in if self?.openedByKey == true { self?.hide() } }
         imageView.onFolder = { [weak self] dir in if self?.shown == true { self?.sidebar.reveal(dir) } }
@@ -342,13 +440,36 @@ final class RootView: NSView {
     func showThumbs() {
         if !thumbsShown {
             thumbsShown = true
+            thumbWidth = fittingThumbWidth()
             imageView.autoAdvance = false
             thumbs.isHidden = false
             needsLayout = true
             layoutSubtreeIfNeeded()
             thumbs.reload(imageView.files)
+            if Self.autoMark { thumbs.startMarking() }
         }
         window?.makeFirstResponder(thumbs.grid)
+    }
+
+    /// View → Select (M) When Thumbnails Open: start M mode every time the pane opens.
+    static var autoMark: Bool {
+        get { UserDefaults.standard.bool(forKey: "autoMark") }
+        set { UserDefaults.standard.set(newValue, forKey: "autoMark") }
+    }
+    @objc func toggleAutoMark(_ sender: Any?) {
+        Self.autoMark.toggle()
+        imageView.flash(Self.autoMark ? "Thumbnails open in M mode" : "Thumbnails open without M mode", seconds: 1.2)
+    }
+
+    /// Pane width when it opens: the room the photo leaves when shown at full height, in whole columns
+    /// (at least two, at most half the window). A tall photo leaves room for many; a wide one, two.
+    private func fittingThumbWidth() -> CGFloat {
+        let step = ThumbPane.cell + ThumbPane.gap
+        func width(_ n: Int) -> CGFloat { CGFloat(n) * step - ThumbPane.gap + 2 * ThumbPane.inset + 2 }
+        let free = imageView.photoAspect.map { bounds.width - bounds.height * $0 } ?? 0
+        var n = 2
+        while width(n + 1) <= free, width(n + 1) <= floor(bounds.width / 2) { n += 1 }
+        return width(n)
     }
 
     func hideThumbs() {
@@ -358,7 +479,7 @@ final class RootView: NSView {
         imageView.autoAdvance = true
         thumbs.isHidden = true
         needsLayout = true
-        window?.makeFirstResponder(imageView)
+        if !treeFocused { window?.makeFirstResponder(imageView) }   // F from the tree: the tree keeps the keyboard
     }
 
     // Menu commands reach the photo even while the tree or thumbnails have the keyboard.
@@ -374,8 +495,10 @@ final class RootView: NSView {
     @objc func redoEdit(_ sender: Any?) { imageView.redoEdit(sender) }
     @objc func saveImage(_ sender: Any?) { imageView.saveImage(sender) }
     @objc func toggleSubfolders(_ sender: Any?) { imageView.toggleSubfolders(sender) }
+    @objc func trashRejected(_ sender: Any?) { imageView.trashRejected(sender) }
     @objc func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(showInFinder(_:)) { return !finderTargets.isEmpty }
+        if item.action == #selector(toggleAutoMark(_:)) { item.state = Self.autoMark ? .on : .off; return true }
         return imageView.validateMenuItem(item)
     }
 
